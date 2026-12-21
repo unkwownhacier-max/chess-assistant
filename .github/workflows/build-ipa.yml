@@ -86,6 +86,8 @@ jobs:
           VERSION=$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST")
           BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw -o - "$PLIST")
           MIN_OS=$(plutil -extract MinimumOSVersion raw -o - "$PLIST" 2>/dev/null || echo unknown)
+          TWEAK_VERSION=$(awk '/^Version:/ {print $2; exit}' control)
+          test -n "$TWEAK_VERSION"
           EXEC="$APP_DIR/$EXEC_NAME"
           if [ ! -f "$EXEC" ]; then echo "::error::executable missing from base IPA"; exit 1; fi
           if [ "$BUNDLE_ID" != "com.chess.iphone" ] && [ "$BUNDLE_ID" != "com.chess.Chess-Online" ]; then
@@ -102,10 +104,11 @@ jobs:
           echo "CHESS_VER=$VERSION" >> "$GITHUB_ENV"
           echo "CHESS_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
           echo "CHESS_MIN_OS=$MIN_OS" >> "$GITHUB_ENV"
+          echo "TWEAK_VERSION=$TWEAK_VERSION" >> "$GITHUB_ENV"
           echo "BASE_SHA256=$SHA" >> "$GITHUB_ENV"
-          echo "OUT=ChessAssistant_v2.5.2_Chess${VERSION}_${{ inputs.label }}.ipa" >> "$GITHUB_ENV"
+          echo "OUT=ChessAssistant_v${TWEAK_VERSION}_Chess${VERSION}_${{ inputs.label }}.ipa" >> "$GITHUB_ENV"
           rm -rf _base
-          echo "base validated: Chess.com $VERSION ($BUNDLE_ID, min iOS $MIN_OS) sha256=$SHA"
+          echo "base validated: Chess.com $VERSION ($BUNDLE_ID, min iOS $MIN_OS) sha256=$SHA | tweak v$TWEAK_VERSION"
 
       - name: Clone Stockfish 18 + fetch net
         run: |
@@ -159,9 +162,11 @@ jobs:
           (cd /tmp/make-4.4.1 && ./configure --prefix="$HOME/.local" >/dev/null && make -j4 >/dev/null && make install >/dev/null)
           python3 -m venv "$RUNNER_TEMP/cyan-venv"
           "$RUNNER_TEMP/cyan-venv/bin/pip" install --quiet --no-input --disable-pip-version-check "https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip"
-          LDID=$(find "$RUNNER_TEMP/cyan-venv/lib/python"*/site-packages -path '*/cyan/tools/Darwin/*/ldid' -type f 2>/dev/null | head -1)
+          ARCH=$(uname -m); [ "$ARCH" = "arm64" ] || ARCH=x86_64
+          LDID=$(find "$RUNNER_TEMP/cyan-venv/lib/python"*/site-packages -path "*/cyan/tools/Darwin/$ARCH/ldid" -type f 2>/dev/null | head -1)
           test -n "$LDID"
           cp "$LDID" "$HOME/.local/bin/ldid" && chmod +x "$HOME/.local/bin/ldid"
+          file "$HOME/.local/bin/ldid"
           echo "$HOME/.local/bin:$RUNNER_TEMP/cyan-venv/bin" >> "$GITHUB_PATH"
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           "$HOME/.local/bin/make" --version | head -1
@@ -220,7 +225,7 @@ jobs:
             echo "- Base IPA SHA-256: ${BASE_SHA256}"
             echo "- Output: ${OUT}"
             echo "- Output SHA-256: $(shasum -a 256 "$OUT" | awk '{print $1}')"
-            echo "- Tweak: com.chess.assistant 2.5.2 built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
+            echo "- Tweak: com.chess.assistant ${TWEAK_VERSION} built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
             echo "- Injection tool: cyan (pyzule-rw), equivalent Azule flow"
             echo
             echo "## In-app paths"
