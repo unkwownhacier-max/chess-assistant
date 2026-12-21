@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label (default macos-latest arm64; use macos-15-intel if arm64 capacity is constrained)"
+        description: "Runner label (default macos-15-intel; arm64 macos-latest is not being acquired)"
         required: false
-        default: "macos-latest"
+        default: "macos-15-intel"
         type: string
 
 permissions:
@@ -21,7 +21,7 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4

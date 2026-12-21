@@ -2,7 +2,7 @@ name: Repo
 
 on:
   workflow_run:
-    workflows: ["Build Chess Assistant"]
+    workflows: ["Build Chess Assistant (.deb)"]
     types: [completed]
   workflow_dispatch:
 
@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,7 +47,7 @@ jobs:
             echo "Codename: ios"
             echo "Architectures: iphoneos-arm64"
             echo "Components: main"
-            echo "Description: On-device Stockfish 16 + Maia 3 assistant for Chess.com"
+            echo "Description: On-device Stockfish 18 + Maia 3 assistant for Chess.com"
             echo "Date: $date_now"
           } > Release
           for algo in MD5Sum:md5sum SHA1:sha1sum SHA256:sha256sum; do
