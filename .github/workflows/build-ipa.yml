@@ -1,64 +1,247 @@
-name: Build IPA
+name: Build IPA (unsigned, TrollStore)
 
 on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: "Direct URL to a decrypted Chess.com .ipa"
-        required: true
+        description: "Direct URL to a decrypted, untweaked Chess.com .ipa (optional; falls back to repo variable/secret BASE_IPA_URL)"
+        required: false
         type: string
       label:
         description: "Label for the output filename (e.g. ios16, ios17)"
         required: true
         default: "ios17"
         type: string
+      base_ipa_source:
+        description: "Where the base IPA came from (recorded in IPA_BASE.md for provenance)"
+        required: true
+        default: "operator-supplied decrypted Chess.com IPA"
+        type: string
+      release_tag:
+        description: "Release tag to attach the IPA to"
+        required: true
+        default: "latest"
+        type: string
 
 permissions:
   contents: write
+
+env:
+  # Forks do not inherit releases, so the Maia model comes from the upstream release with a pinned digest.
+  MAIA_MODEL_URL: https://github.com/epic0001/chess-assistant/releases/download/maia-model/maia3_5m.mlpackage.zip
+  MAIA_MODEL_SHA256: 2bcb6da75fad98af225bdb178c8aebe40da592394f52b48f2be63b03273a8053
 
 jobs:
   build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Download decrypted IPA
-        run: |
-          curl -fL --retry 3 -o chess.ipa "${{ inputs.ipa_url }}"
-          [ -s chess.ipa ] || { echo "::error::downloaded IPA is empty"; exit 1; }
-
-      - name: Read Chess version + set output name
-        run: |
-          unzip -qq chess.ipa -d _ver
-          PLIST="$(find _ver/Payload -maxdepth 2 -name Info.plist | head -1)"
-          VER="$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST" 2>/dev/null || echo unknown)"
-          rm -rf _ver
-          echo "CHESS_VER=$VER" >> "$GITHUB_ENV"
-          echo "OUT=ChessAssistant_v2.5.2_Chess${VER}_${{ inputs.label }}.ipa" >> "$GITHUB_ENV"
-          echo "output: ChessAssistant_v2.5.2_Chess${VER}_${{ inputs.label }}.ipa"
-
-      - name: Download Chess Assistant .deb
+      - name: Resolve base IPA source
         env:
-          GH_TOKEN: ${{ github.token }}
+          INPUT_URL: ${{ inputs.ipa_url }}
+          BASE_IPA_URL: ${{ vars.BASE_IPA_URL || secrets.BASE_IPA_URL }}
         run: |
-          gh release download latest --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --dir . --clobber
-          mv com.chess.assistant_*.deb chess-assistant.deb
-          ls -la chess-assistant.deb
+          set -euo pipefail
+          URL="${INPUT_URL:-$BASE_IPA_URL}"
+          if [ -z "$URL" ]; then
+            echo "::error::Missing decrypted Chess.com IPA base. Pass inputs.ipa_url or set repository secret/variable BASE_IPA_URL to a direct URL of a decrypted, untweaked Chess.com IPA matching your iOS version. No base IPA is bundled in this repo."
+            exit 1
+          fi
+          if [ -n "$INPUT_URL" ]; then
+            echo "source_desc=workflow input ipa_url" >> "$GITHUB_ENV"
+            printf '%s\n' "$INPUT_URL" > url_display.txt
+          else
+            echo "source_desc=repository secret/variable BASE_IPA_URL" >> "$GITHUB_ENV"
+            : > url_display.txt
+          fi
+          echo "source_label=${{ inputs.base_ipa_source }}" >> "$GITHUB_ENV"
+          echo "url=$URL" >> "$GITHUB_ENV"
 
-      - name: Install cyan
+      - name: Download base IPA
         run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 5 -o base.ipa "$url"
+          SIZE=$(stat -f%z base.ipa)
+          echo "base IPA bytes: $SIZE"
+          if [ "$SIZE" -lt 52428800 ]; then echo "::error::base IPA is smaller than 50 MB, not a Chess.com IPA"; exit 1; fi
+          if [ "$SIZE" -gt 2147483648 ]; then echo "::error::base IPA exceeds the 2 GB ceiling"; exit 1; fi
+          unzip -tqq base.ipa
+
+      - name: Inspect and validate base IPA
+        run: |
+          set -euo pipefail
+          rm -rf _base && mkdir _base
+          unzip -qq base.ipa -d _base
+          APP_DIR=$(find _base/Payload -maxdepth 1 -name '*.app' | head -1)
+          if [ -z "$APP_DIR" ]; then echo "::error::base IPA has no Payload/*.app"; exit 1; fi
+          PLIST="$APP_DIR/Info.plist"
+          EXEC_NAME=$(plutil -extract CFBundleExecutable raw -o - "$PLIST")
+          VERSION=$(plutil -extract CFBundleShortVersionString raw -o - "$PLIST")
+          BUNDLE_ID=$(plutil -extract CFBundleIdentifier raw -o - "$PLIST")
+          MIN_OS=$(plutil -extract MinimumOSVersion raw -o - "$PLIST" 2>/dev/null || echo unknown)
+          EXEC="$APP_DIR/$EXEC_NAME"
+          if [ ! -f "$EXEC" ]; then echo "::error::executable missing from base IPA"; exit 1; fi
+          if [ "$BUNDLE_ID" != "com.chess.iphone" ] && [ "$BUNDLE_ID" != "com.chess.Chess-Online" ]; then
+            echo "::error::base IPA bundle id is $BUNDLE_ID, not Chess.com"; exit 1
+          fi
+          if otool -l "$EXEC" | grep -q 'cryptid 1'; then
+            echo "::error::base IPA main binary is encrypted (cryptid 1). Supply a decrypted IPA."; exit 1
+          fi
+          if [ -e "$APP_DIR/Frameworks/Chess.dylib" ]; then
+            echo "::error::base IPA already contains Chess.dylib. Supply an untweaked decrypted Chess.com IPA."; exit 1
+          fi
+          SHA=$(shasum -a 256 base.ipa | awk '{print $1}')
+          echo "CHESS_EXEC_NAME=$EXEC_NAME" >> "$GITHUB_ENV"
+          echo "CHESS_VER=$VERSION" >> "$GITHUB_ENV"
+          echo "CHESS_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
+          echo "CHESS_MIN_OS=$MIN_OS" >> "$GITHUB_ENV"
+          echo "BASE_SHA256=$SHA" >> "$GITHUB_ENV"
+          echo "OUT=ChessAssistant_v2.5.2_Chess${VERSION}_${{ inputs.label }}.ipa" >> "$GITHUB_ENV"
+          rm -rf _base
+          echo "base validated: Chess.com $VERSION ($BUNDLE_ID, min iOS $MIN_OS) sha256=$SHA"
+
+      - name: Clone Stockfish 18 + fetch net
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch sf_18 https://github.com/official-stockfish/Stockfish.git sf
+          cd sf/src && make net && ls -la *.nnue
+
+      - name: Cross-compile Stockfish for iOS arm64 -> libstockfish.a
+        run: |
+          set -euo pipefail
+          cd sf/src
+          SDK=$(xcrun -sdk iphoneos --show-sdk-path)
+          CXX=$(xcrun -sdk iphoneos -f clang++)
+          FLAGS="-arch arm64 -isysroot $SDK -miphoneos-version-min=15.0 \
+                 -std=c++17 -O3 -DNDEBUG -fno-exceptions \
+                 -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8 \
+                 -I. -w"
+          for f in $(find . -name '*.cpp' ! -path './universal/*'); do
+            $CXX $FLAGS -c "$f" -o "$f.o"
+          done
+          ar rcs libstockfish.a $(find . -name '*.cpp.o' ! -name 'main.cpp.o')
+          echo "libstockfish.a: $(du -h libstockfish.a | cut -f1)"
+
+      - name: Fetch Maia CoreML model into layout
+        run: |
+          set -euo pipefail
+          mkdir -p "layout/Library/Application Support/Chess"
+          curl -fL --retry 3 --retry-delay 5 -o model.zip "$MAIA_MODEL_URL"
+          echo "$MAIA_MODEL_SHA256  model.zip" | shasum -a 256 -c -
+          unzip -q model.zip -d "layout/Library/Application Support/Chess"
+          chmod -R a+rX "layout/Library/Application Support/Chess"
+          MP="layout/Library/Application Support/Chess/maia3_5m.mlpackage"
+          test -f "$MP/Manifest.json"
+          test -f "$MP/Data/com.apple.CoreML/model.mlmodel"
+          test -f "$MP/Data/com.apple.CoreML/weights/weight.bin"
+          cp "$MP/Manifest.json" maia_mfst.json
+          cp "$MP/Data/com.apple.CoreML/model.mlmodel" maia_model.bin
+          cp "$MP/Data/com.apple.CoreML/weights/weight.bin" maia_wghts.bin
+          ls -la maia_mfst.json maia_model.bin maia_wghts.bin
+
+      - name: Setup Theos
+        uses: beerpiss/theos-action@v1
+        with:
+          cache: true
+
+      - name: Build .deb
+        run: make package FINALPACKAGE=1
+        env:
+          THEOS: ${{ github.workspace }}/theos
+
+      - name: Install injection tooling (cyan / pyzule-rw)
+        run: |
+          set -euo pipefail
           brew install ldid
           pipx install --force https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
 
-      - name: Inject tweak into IPA
+      - name: Inject tweak, hooking library and Maia model into base IPA
         run: |
-          cyan -i chess.ipa -o "$OUT" \
-               -uwef chess-assistant.deb -n "Chess" -b com.chess.iphone
+          set -euo pipefail
+          DEB=$(ls packages/*.deb | head -1)
+          cp "$DEB" chess-assistant.deb
+          MODEL_DIR="layout/Library/Application Support/Chess/maia3_5m.mlpackage"
+          cyan -i base.ipa -o "$OUT" -u -w -e -f chess-assistant.deb "$MODEL_DIR" -n "Chess" --overwrite
           ls -la "$OUT"
 
-      - name: Publish IPA to release
+      - name: Verify injected IPA
+        run: |
+          set -euo pipefail
+          rm -rf _verify && mkdir _verify
+          unzip -qq "$OUT" -d _verify
+          APP_DIR=$(find _verify/Payload -maxdepth 1 -name '*.app' | head -1)
+          EXEC="$APP_DIR/$CHESS_EXEC_NAME"
+          DYLIB="$APP_DIR/Frameworks/Chess.dylib"
+          test -f "$DYLIB" || { echo "::error::Chess.dylib missing from app"; exit 1; }
+          otool -L "$EXEC" | grep -q 'Chess.dylib' || { echo "::error::main executable does not load Chess.dylib"; exit 1; }
+          otool -L "$DYLIB" | grep -qi 'CydiaSubstrate' || { echo "::error::Chess.dylib not relinked to CydiaSubstrate"; exit 1; }
+          test -e "$APP_DIR/Frameworks/CydiaSubstrate.framework/CydiaSubstrate" || { echo "::error::hooking library missing from app"; exit 1; }
+          otool -l "$DYLIB" | grep -q '__maia_mfst' || { echo "::error::Maia manifest section missing from Chess.dylib"; exit 1; }
+          otool -l "$DYLIB" | grep -q '__maia_model' || { echo "::error::Maia model section missing from Chess.dylib"; exit 1; }
+          otool -l "$DYLIB" | grep -q '__maia_wghts' || { echo "::error::Maia weights section missing from Chess.dylib"; exit 1; }
+          strings "$DYLIB" | grep -qi 'stockfish' || { echo "::error::Stockfish not found inside Chess.dylib"; exit 1; }
+          test -f "$APP_DIR/maia3_5m.mlpackage/Manifest.json" || { echo "::error::in-app Maia model missing"; exit 1; }
+          test -f "$APP_DIR/maia3_5m.mlpackage/Data/com.apple.CoreML/model.mlmodel" || { echo "::error::in-app Maia model.mlmodel missing"; exit 1; }
+          test -f "$APP_DIR/maia3_5m.mlpackage/Data/com.apple.CoreML/weights/weight.bin" || { echo "::error::in-app Maia weight.bin missing"; exit 1; }
+          if otool -l "$EXEC" | grep -q 'cryptid 1'; then echo "::error::output executable is still encrypted"; exit 1; fi
+          echo "verification passed: tweak, hooking library, Stockfish and Maia model are in the IPA"
+          rm -rf _verify
+
+      - name: Write provenance record
+        run: |
+          set -euo pipefail
+          {
+            echo "# IPA build provenance"
+            echo
+            echo "- Built (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Source commit: ${GITHUB_SHA}"
+            echo "- Base IPA origin: ${source_desc}"
+            echo "- Base IPA description: ${source_label}"
+            if [ -s url_display.txt ]; then echo "- Base IPA URL: $(cat url_display.txt)"; fi
+            echo "- Base IPA app: Chess.com ${CHESS_VER} (bundle ${CHESS_BUNDLE_ID}, minimum iOS ${CHESS_MIN_OS})"
+            echo "- Base IPA SHA-256: ${BASE_SHA256}"
+            echo "- Output: ${OUT}"
+            echo "- Output SHA-256: $(shasum -a 256 "$OUT" | awk '{print $1}')"
+            echo "- Tweak: com.chess.assistant 2.5.2 built from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
+            echo "- Injection tool: cyan (pyzule-rw), equivalent Azule flow"
+            echo
+            echo "## In-app paths"
+            echo
+            echo "- Payload/Chess.app/Frameworks/Chess.dylib (tweak with embedded Stockfish and Maia sections)"
+            echo "- Payload/Chess.app/Frameworks/CydiaSubstrate.framework (hooking library)"
+            echo "- Payload/Chess.app/maia3_5m.mlpackage/ (Maia 3 CoreML model)"
+            echo "- Main executable has a weak load command for @rpath/Chess.dylib"
+            echo
+            echo "## Fair play"
+            echo
+            echo "Using this build on Chess.com breaks the fair-play policy and can get the account banned."
+          } > IPA_BASE.md
+          cat IPA_BASE.md
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChessAssistant-${{ inputs.label }}
+          path: |
+            ChessAssistant_*.ipa
+            IPA_BASE.md
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach IPA to release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload latest "$OUT" --repo "$GITHUB_REPOSITORY" --clobber
-          gh release upload v2.5.2 "$OUT" --repo "$GITHUB_REPOSITORY" --clobber || true
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$TAG" = "latest" ]; then
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Chess Assistant (rolling build)" --prerelease --notes "Rolling IPA/deb builds. Base IPA provenance is in each IPA_BASE.md."
+            else
+              gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Chess Assistant $TAG" --notes "Unsigned IPA for TrollStore. Base IPA provenance is in IPA_BASE.md."
+            fi
+          fi
+          gh release upload "$TAG" "$OUT" IPA_BASE.md --repo "$GITHUB_REPOSITORY" --clobber

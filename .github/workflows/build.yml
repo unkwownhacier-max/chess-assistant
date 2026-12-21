@@ -1,4 +1,4 @@
-name: Build Chess Assistant
+name: Build Chess Assistant (.deb)
 
 on:
   push:
@@ -7,6 +7,11 @@ on:
 
 permissions:
   contents: write
+
+env:
+  # Forks do not inherit releases, so the Maia model comes from the upstream release with a pinned digest.
+  MAIA_MODEL_URL: https://github.com/epic0001/chess-assistant/releases/download/maia-model/maia3_5m.mlpackage.zip
+  MAIA_MODEL_SHA256: 2bcb6da75fad98af225bdb178c8aebe40da592394f52b48f2be63b03273a8053
 
 jobs:
   build:
@@ -17,11 +22,13 @@ jobs:
 
       - name: Clone Stockfish 18 + fetch net
         run: |
+          set -euo pipefail
           git clone --depth 1 --branch sf_18 https://github.com/official-stockfish/Stockfish.git sf
           cd sf/src && make net && ls -la *.nnue
 
       - name: Cross-compile Stockfish for iOS arm64 -> libstockfish.a
         run: |
+          set -euo pipefail
           cd sf/src
           SDK=$(xcrun -sdk iphoneos --show-sdk-path)
           CXX=$(xcrun -sdk iphoneos -f clang++)
@@ -29,7 +36,6 @@ jobs:
                  -std=c++17 -O3 -DNDEBUG -fno-exceptions \
                  -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8 \
                  -I. -w"
-          set -e
           for f in $(find . -name '*.cpp' ! -path './universal/*'); do
             $CXX $FLAGS -c "$f" -o "$f.o"
           done
@@ -37,15 +43,17 @@ jobs:
           echo "libstockfish.a: $(du -h libstockfish.a | cut -f1)"
 
       - name: Fetch Maia CoreML model into layout
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p "layout/Library/Application Support/Chess"
-          gh release download maia-model --repo "${{ github.repository }}" --pattern "maia3_5m.mlpackage.zip" --output model.zip
+          curl -fL --retry 3 --retry-delay 5 -o model.zip "$MAIA_MODEL_URL"
+          echo "$MAIA_MODEL_SHA256  model.zip" | shasum -a 256 -c -
           unzip -q model.zip -d "layout/Library/Application Support/Chess"
           chmod -R a+rX "layout/Library/Application Support/Chess"
-          find "layout/Library/Application Support/Chess" -maxdepth 2 -print
           MP="layout/Library/Application Support/Chess/maia3_5m.mlpackage"
+          test -f "$MP/Manifest.json"
+          test -f "$MP/Data/com.apple.CoreML/model.mlmodel"
+          test -f "$MP/Data/com.apple.CoreML/weights/weight.bin"
           cp "$MP/Manifest.json" maia_mfst.json
           cp "$MP/Data/com.apple.CoreML/model.mlmodel" maia_model.bin
           cp "$MP/Data/com.apple.CoreML/weights/weight.bin" maia_wghts.bin
@@ -61,10 +69,32 @@ jobs:
         env:
           THEOS: ${{ github.workspace }}/theos
 
+      - name: Verify .deb contents
+        run: |
+          set -euo pipefail
+          DEB=$(ls packages/*.deb | head -1)
+          echo "built: $DEB"
+          rm -rf _deb && mkdir _deb && cd _deb
+          ar -x "../$DEB"
+          tar -tf data.tar.* > contents.txt
+          grep -q 'Chess.dylib' contents.txt
+          grep -q 'maia3_5m.mlpackage' contents.txt
+          cat contents.txt
+          cd .. && rm -rf _deb
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chess-assistant-deb
+          path: packages/*.deb
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Publish .deb as release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           DEB=$(ls packages/*.deb | head -1)
           echo "built: $DEB"
           gh release delete latest --yes --cleanup-tag || true
@@ -72,4 +102,3 @@ jobs:
             --title "Chess Assistant (rolling build)" \
             --notes "Rolling dev build. Use the v2.5.2 release for the stable download." \
             --prerelease
-          gh release upload v2.5.2 "$DEB" --clobber || true
