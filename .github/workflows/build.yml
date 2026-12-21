@@ -65,10 +65,25 @@ jobs:
           cp "$MP/Data/com.apple.CoreML/weights/weight.bin" maia_wghts.bin
           ls -la maia_mfst.json maia_model.bin maia_wghts.bin
 
-      - name: Setup Theos
-        uses: beerpiss/theos-action@v1
-        with:
-          cache: true
+      - name: Setup Theos (no Homebrew)
+        run: |
+          set -euo pipefail
+          THEOS="$GITHUB_WORKSPACE/theos"
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+          curl -fsSL --retry 3 https://github.com/theos/sdks/archive/master.tar.gz | tar -xzf - --strip-components=1 -C "$THEOS/sdks"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL --retry 3 https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz -o /tmp/make.tar.gz
+          tar -xzf /tmp/make.tar.gz -C /tmp
+          (cd /tmp/make-4.4.1 && ./configure --prefix="$HOME/.local" >/dev/null && make -j4 >/dev/null && make install >/dev/null)
+          python3 -m venv "$RUNNER_TEMP/cyan-venv"
+          "$RUNNER_TEMP/cyan-venv/bin/pip" install --quiet --no-input --disable-pip-version-check "https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip"
+          LDID=$(find "$RUNNER_TEMP/cyan-venv/lib/python"*/site-packages -path '*/cyan/tools/Darwin/*/ldid' -type f 2>/dev/null | head -1)
+          test -n "$LDID"
+          cp "$LDID" "$HOME/.local/bin/ldid" && chmod +x "$HOME/.local/bin/ldid"
+          echo "$HOME/.local/bin:$RUNNER_TEMP/cyan-venv/bin" >> "$GITHUB_PATH"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/make" --version | head -1
 
       - name: Build .deb
         run: make package FINALPACKAGE=1

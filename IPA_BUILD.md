@@ -13,14 +13,19 @@ Supply it one of these ways:
 
 Every run records the base IPA app version, bundle id, minimum iOS, SHA-256 and origin in `IPA_BASE.md`, uploaded next to the IPA as a workflow artifact and attached to the release. The workflow refuses an encrypted binary (`cryptid 1`), a wrong bundle id, or an IPA that already contains `Chess.dylib`.
 
+## Runner label
+
+Both workflows default to `macos-latest` (arm64). If that pool reports "The job was not acquired by Runner of type hosted", dispatch with `runner = macos-15-intel` (the workflows accept an optional `runner` input).
+
 ## What the workflow does
 
 1. Downloads and validates the base IPA.
 2. Clones Stockfish `sf_18`, fetches the NNUE nets and cross-compiles `libstockfish.a` for iOS arm64 (same as upstream).
 3. Downloads `maia3_5m.mlpackage.zip` from the upstream `maia-model` release and verifies SHA-256 `2bcb6da75fad98af225bdb178c8aebe40da592394f52b48f2be63b03273a8053` (forks do not inherit releases).
-4. Sets up Theos (`beerpiss/theos-action@v1`) and runs `make package FINALPACKAGE=1`.
-5. Injects the `.deb` and the Maia model folder with `cyan` (pyzule-rw, an Azule-equivalent IPA patcher): `cyan -i base.ipa -o OUT -u -w -e -f chess-assistant.deb maia3_5m.mlpackage -n Chess --overwrite`.
-6. Verifies the output IPA layout, then uploads it as a workflow artifact and attaches it to the release.
+4. Sets up Theos without Homebrew: clones `theos/theos` and `theos/sdks`, builds GNU make 4.4.1 from source, and uses the `ldid` bundled with cyan.
+5. Runs `make package FINALPACKAGE=1`.
+6. Injects the `.deb` and the Maia model folder with `cyan` (pyzule-rw, an Azule-equivalent IPA patcher): `cyan -i base.ipa -o OUT -u -w -e -f chess-assistant.deb maia3_5m.mlpackage -n Chess --overwrite`.
+7. Verifies the output IPA layout, then uploads it as a workflow artifact and attaches it to the release.
 
 Expected in-app paths:
 
